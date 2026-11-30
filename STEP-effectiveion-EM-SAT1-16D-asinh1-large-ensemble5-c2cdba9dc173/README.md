@@ -93,9 +93,9 @@ up to `500 GB`, without filtering out hard regions):
 | pfi_gb | 0.8316 | 3.562 | 0.6385 |
 
 The full-space `R²` (`0.78–0.84` across `5.0.x`) is dominated by stiff electromagnetic bursts near the `500 GB`
-ceiling; on realistic STEP operating profiles (held-out `P16` ramp-up and out-of-sample `DIND4` ramp), `5.0.0`
-and `5.0.1` reach `R² = 0.89–0.996`, and coupled flux-driven JINTRAC replays (`P16`, `BC13` flat-top, rotating
-`SPP2`) match native TGLF closely (e.g. `BC13` core MAE `0.21 keV` $T_e$, `0.16 keV` $T_i$).
+ceiling; on realistic STEP SPP2 and SPP3 operating profiles, `5.0.0` and `5.0.1` reach `R² = 0.89–0.996`, and
+coupled flux-driven JINTRAC ramp-up and flat-top simulations match native TGLF closely (e.g. flat-top core MAE
+`0.21 keV` $T_e$, `0.16 keV` $T_i$).
 [Full metrics](production_metrics.json) cover both validation and test splits.
 
 ## Uncertainty, domain guard, and limits
