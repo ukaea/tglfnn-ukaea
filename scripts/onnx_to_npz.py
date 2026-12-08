@@ -35,6 +35,30 @@ Each ensemble member computes, for normalised inputs z = (x - input_mean) / inpu
 The members are combined as mean = E[mu], variance = E[var] + Var[mu], and
 un-normalised as mean * output_std + output_mean, variance * output_std**2.
 
+STEP EM 5.0.x models (architecture = "resnet_v42") additionally store:
+
+    architecture           ()               "resnet_v42"
+    input_log10_mask       (n_out, n_in)  bool  inputs transformed by log10(max(x, floor))
+    input_log10_floor      (n_out,)       f32
+    asinh_scale            (n_out,)       f32   physical_y = asinh_scale * sinh(clip(z, asinh_clip))
+    asinh_clip             (n_out, 2)     f32   [lo, hi] clip bounds before sinh/cosh
+    clamp_mean_min         (n_out,)       f32   lower clamp on mean (NaN if unclamped)
+    layer_norm_epsilon     (n_out,)       f32   epsilon for all LayerNorm layers
+    num_blocks             (n_out,)       int   residual blocks per member
+    activation             (n_out,)       str   per-flux activation ("mish" or "gelu")
+    {flux}/inp/{weight,bias}
+    {flux}/block_{b}/{norm,linear1,linear2}/{weight,bias}
+    {flux}/norm/{weight,bias}
+    {flux}/{mean,var}_head_{0,2}/{weight,bias}
+    {flux}/cal/{theta,aux_mean,aux_std,rmin_idx,betae_idx,var_floor,z_clip,
+                aux_mean_floor,aux_clip,mag_scale,mag_knots,near_zero_scale,
+                neg_scale,neg_clip,betae_floor,oc70_ramp,oc85_ramp,
+                lowb_oc_rmin_ramp,lowb_oc_betae_ramp,eta_clip,var_clip}
+
+Every knot, threshold, clip bound, floor, and LayerNorm epsilon is read from the
+ONNX graph and stored in the npz (see `_forward_resnet_v42` for the exact forward
+pass).
+
 Usage:
     python scripts/onnx_to_npz.py MultiMachineHyper_1Aug25 --version 3.2.1 \
         -o tglfnn_ukaea/weights/multimachine/3.2.1.npz --verify \
@@ -390,30 +414,47 @@ def parse_onnx_resnet_v42(graph):
     def stack_param(suffix):
         return np.stack([initializers[f"base.members.{m}.{suffix}"] for m in members])
 
-    # Verify identical input scalers across members.
+    # Verify identical input scalers across members (ONNX may deduplicate shared buffers).
     x_mean = initializers["base.members.0.scaler.x_mean"].reshape(num_inputs)
     x_std = initializers["base.members.0.scaler.x_std"].reshape(num_inputs)
     log10_mask = initializers["base.members.0.scaler.log10_mask"].astype(bool).reshape(num_inputs)
     for m in members[1:]:
-        if not (
+        if f"base.members.{m}.scaler.x_mean" in initializers and not (
             np.array_equal(initializers[f"base.members.{m}.scaler.x_mean"].reshape(num_inputs), x_mean)
             and np.array_equal(initializers[f"base.members.{m}.scaler.x_std"].reshape(num_inputs), x_std)
             and np.array_equal(initializers[f"base.members.{m}.scaler.log10_mask"].astype(bool).reshape(num_inputs), log10_mask)
         ):
             raise ValueError(f"member {m} input scaler differs from member 0")
 
-    # Read scalar constants directly from the ONNX graph nodes.
+    # Read scalar constants directly from the ONNX graph nodes (following
+    # Identity nodes and checking both Constant nodes and initializers).
     node_by_out = {n.output[0]: n for n in graph.node if n.output}
 
-    def const_val(tensor_name):
-        return walk.constant(tensor_name)
+    def scalar_val(tensor_name):
+        while tensor_name in node_by_out and node_by_out[tensor_name].op_type == "Identity":
+            tensor_name = node_by_out[tensor_name].input[0]
+        if tensor_name in initializers:
+            return float(initializers[tensor_name].item())
+        return float(walk.constant(tensor_name).item())
+
+    # LayerNorm epsilon (verified identical across all LayerNormalization nodes).
+    ln_epsilons = {
+        float(onnx.helper.get_attribute_value(a))
+        for n in graph.node
+        if n.op_type == "LayerNormalization"
+        for a in n.attribute
+        if a.name == "epsilon"
+    }
+    if len(ln_epsilons) != 1:
+        raise ValueError(f"inconsistent LayerNormalization epsilons: {ln_epsilons}")
+    layer_norm_epsilon = ln_epsilons.pop()
 
     # Input log10 floor from scaler Clip node.
     scaler_clip = next(
         n for n in graph.node
         if n.op_type == "Clip" and n.input[0] == graph_input.name
     )
-    input_log10_floor = float(const_val(scaler_clip.input[1]).item())
+    input_log10_floor = scalar_val(scaler_clip.input[1])
 
     # Activation: mish uses Softplus->Tanh->Mul on inp.0 output; gelu uses Erf.
     inp_gemm = next(
@@ -435,32 +476,94 @@ def parse_onnx_resnet_v42(graph):
     )
     var_squeeze = walk.next_node(var_softplus.output[0], "Squeeze")
     var_add = walk.next_node(var_squeeze.output[0], "Add")
-    variance_epsilon = float(const_val(var_add.input[1]).item())
+    variance_epsilon = scalar_val(var_add.input[1])
 
-    # Member output scaling: mu * y_std + y_mean, then asinh_scale * sinh(clip(z, -15, 15)).
+    # Member output scaling: mu * y_std + y_mean, then asinh_scale * sinh(clip(z, lo, hi)).
     m0_mul = node_by_out["/base/members.0/Mul_output_0"]
     m0_add = node_by_out["/base/members.0/Add_output_0"]
+    m0_clip = node_by_out["/base/members.0/Clip_output_0"]
     m0_mul4 = node_by_out["/base/members.0/Mul_4_output_0"]
-    output_std = float(const_val(m0_mul.input[1]).item())
-    output_mean = float(const_val(m0_add.input[1]).item())
-    asinh_scale = float(const_val(m0_mul4.input[1]).item())
+    output_std = scalar_val(m0_mul.input[1])
+    output_mean = scalar_val(m0_add.input[1])
+    asinh_clip = np.array(
+        [scalar_val(m0_clip.input[1]), scalar_val(m0_clip.input[2])], dtype=np.float32
+    )
+    asinh_scale = scalar_val(m0_mul4.input[1])
+    for m in members[1:]:
+        mc = node_by_out[f"/base/members.{m}/Clip_output_0"]
+        mc_bounds = np.array(
+            [scalar_val(mc.input[1]), scalar_val(mc.input[2])], dtype=np.float32
+        )
+        if not np.array_equal(mc_bounds, asinh_clip):
+            raise ValueError(f"member {m} asinh clip {mc_bounds} differs from member 0 {asinh_clip}")
 
     # Mean clamping (heat fluxes clamp >= 0; particle flux is unclamped).
     mean_node = node_by_out["mean"]
     mean_src = node_by_out[mean_node.input[0]]
     if mean_src.op_type == "Clip":
-        clamp_mean_min = float(const_val(mean_src.input[1]).item())
+        clamp_mean_min = scalar_val(mean_src.input[1])
     else:
         clamp_mean_min = float("nan")
 
-    # Calibration wrapper feature indices (rmin_idx, betae_idx) from Gather on input.
+    # Calibration wrapper feature indices and all constants directly from the ONNX graph.
     input_gathers = [
         n for n in graph.node if n.op_type == "Gather" and n.input[0] == graph_input.name
     ]
     if len(input_gathers) != 2:
         raise ValueError(f"expected 2 Gather nodes on input for calibration, got {len(input_gathers)}")
-    rmin_idx = int(const_val(input_gathers[0].input[1]).item())
-    betae_idx = int(const_val(input_gathers[1].input[1]).item())
+    rmin_idx = int(scalar_val(input_gathers[0].input[1]))
+    betae_idx = int(scalar_val(input_gathers[1].input[1]))
+
+    def clip_bounds(out_name):
+        n = node_by_out[out_name]
+        if n.op_type != "Clip":
+            raise ValueError(f"expected Clip at {out_name}, got {n.op_type}")
+        return np.array([scalar_val(n.input[1]), scalar_val(n.input[2])], dtype=np.float32)
+
+    cal_var_floor = np.float32(scalar_val(node_by_out["/Clip_output_0"].input[1]))
+    cal_z_clip = clip_bounds("/Clip_1_output_0")
+    cal_aux_mean_floor = np.float32(scalar_val(node_by_out["/Clip_2_output_0"].input[1]))
+    cal_aux_clip = clip_bounds("/Clip_3_output_0")
+    cal_mag_scale = np.float32(scalar_val(node_by_out["/Div_1_output_0"].input[1]))
+
+    k0 = scalar_val(node_by_out["/Sub_1_output_0"].input[1])
+    d0 = scalar_val(node_by_out["/Div_2_output_0"].input[1])
+    k1 = scalar_val(node_by_out["/Sub_2_output_0"].input[1])
+    d1 = scalar_val(node_by_out["/Div_3_output_0"].input[1])
+    k2 = scalar_val(node_by_out["/Sub_3_output_0"].input[1])
+    d2 = scalar_val(node_by_out["/Div_4_output_0"].input[1])
+    k3 = scalar_val(node_by_out["/Sub_4_output_0"].input[1])
+    d3 = scalar_val(node_by_out["/Div_5_output_0"].input[1])
+    if not (
+        math.isclose(k0 + d0, k1, rel_tol=1e-5, abs_tol=1e-6)
+        and math.isclose(k1 + d1, k2, rel_tol=1e-5, abs_tol=1e-6)
+        and math.isclose(k2 + d2, k3, rel_tol=1e-5, abs_tol=1e-6)
+    ):
+        raise ValueError("inconsistent calibration magnitude knots in ONNX graph")
+    cal_mag_knots = np.array([k0, k1, k2, k3, k3 + d3], dtype=np.float32)
+
+    cal_near_zero_scale = np.float32(scalar_val(node_by_out["/Div_6_output_0"].input[1]))
+    cal_neg_scale = np.float32(scalar_val(node_by_out["/Div_7_output_0"].input[1]))
+    cal_neg_clip = clip_bounds("/Clip_8_output_0")
+    cal_betae_floor = np.float32(scalar_val(node_by_out["/Clip_9_output_0"].input[1]))
+    cal_oc70_ramp = np.array(
+        [scalar_val(node_by_out["/Sub_9_output_0"].input[1]), scalar_val(node_by_out["/Div_8_output_0"].input[1])],
+        dtype=np.float32,
+    )
+    cal_oc85_ramp = np.array(
+        [scalar_val(node_by_out["/Sub_10_output_0"].input[1]), scalar_val(node_by_out["/Div_9_output_0"].input[1])],
+        dtype=np.float32,
+    )
+    cal_lowb_oc_rmin_ramp = np.array(
+        [scalar_val(node_by_out["/Sub_11_output_0"].input[1]), scalar_val(node_by_out["/Div_10_output_0"].input[1])],
+        dtype=np.float32,
+    )
+    cal_lowb_oc_betae_ramp = np.array(
+        [scalar_val(node_by_out["/Sub_12_output_0"].input[0]), scalar_val(node_by_out["/Div_11_output_0"].input[1])],
+        dtype=np.float32,
+    )
+    cal_eta_clip = clip_bounds("/Clip_14_output_0")
+    cal_var_clip = clip_bounds("/Clip_15_output_0")
 
     block_params = []
     for b in blocks:
@@ -479,6 +582,7 @@ def parse_onnx_resnet_v42(graph):
         "num_blocks": len(blocks),
         "hidden_size": int(initializers["base.members.0.model.inp.0.weight"].shape[0]),
         "activation": activation,
+        "layer_norm_epsilon": np.float32(layer_norm_epsilon),
         "input_mean": x_mean.astype(np.float64),
         "input_std": x_std.astype(np.float64),
         "input_log10_mask": log10_mask,
@@ -486,6 +590,7 @@ def parse_onnx_resnet_v42(graph):
         "output_mean": output_mean,
         "output_std": output_std,
         "asinh_scale": np.float32(asinh_scale),
+        "asinh_clip": asinh_clip,
         "clamp_mean_min": np.float32(clamp_mean_min),
         "variance_epsilon": np.float32(variance_epsilon),
         "inp_weight": stack_param("model.inp.0.weight"),
@@ -506,6 +611,22 @@ def parse_onnx_resnet_v42(graph):
         "cal_aux_std": initializers["aux_std"].astype(np.float32).reshape(2),
         "cal_rmin_idx": np.int64(rmin_idx),
         "cal_betae_idx": np.int64(betae_idx),
+        "cal_var_floor": cal_var_floor,
+        "cal_z_clip": cal_z_clip,
+        "cal_aux_mean_floor": cal_aux_mean_floor,
+        "cal_aux_clip": cal_aux_clip,
+        "cal_mag_scale": cal_mag_scale,
+        "cal_mag_knots": cal_mag_knots,
+        "cal_near_zero_scale": cal_near_zero_scale,
+        "cal_neg_scale": cal_neg_scale,
+        "cal_neg_clip": cal_neg_clip,
+        "cal_betae_floor": cal_betae_floor,
+        "cal_oc70_ramp": cal_oc70_ramp,
+        "cal_oc85_ramp": cal_oc85_ramp,
+        "cal_lowb_oc_rmin_ramp": cal_lowb_oc_rmin_ramp,
+        "cal_lowb_oc_betae_ramp": cal_lowb_oc_betae_ramp,
+        "cal_eta_clip": cal_eta_clip,
+        "cal_var_clip": cal_var_clip,
     }
 
 
@@ -589,8 +710,10 @@ def build_arrays(networks, onnx_paths, model_dir, version, input_labels):
             "output_mean": per_flux("output_mean", np.float64),
             "output_std": per_flux("output_std", np.float64),
             "asinh_scale": per_flux("asinh_scale", np.float32),
+            "asinh_clip": per_flux("asinh_clip", np.float32),
             "clamp_mean_min": per_flux("clamp_mean_min", np.float32),
             "variance_epsilon": per_flux("variance_epsilon", np.float32),
+            "layer_norm_epsilon": per_flux("layer_norm_epsilon", np.float32),
             "num_estimators": per_flux("num_estimators", np.int64),
             "num_blocks": per_flux("num_blocks", np.int64),
             "hidden_size": per_flux("hidden_size", np.int64),
@@ -615,11 +738,30 @@ def build_arrays(networks, onnx_paths, model_dir, version, input_labels):
                 for idx in (0, 2):
                     arrays[f"{flux}/{head}_head_{idx}/weight"] = net[f"{head}_head_{idx}_weight"]
                     arrays[f"{flux}/{head}_head_{idx}/bias"] = net[f"{head}_head_{idx}_bias"]
-            arrays[f"{flux}/cal/theta"] = net["cal_theta"]
-            arrays[f"{flux}/cal/aux_mean"] = net["cal_aux_mean"]
-            arrays[f"{flux}/cal/aux_std"] = net["cal_aux_std"]
-            arrays[f"{flux}/cal/rmin_idx"] = net["cal_rmin_idx"]
-            arrays[f"{flux}/cal/betae_idx"] = net["cal_betae_idx"]
+            for key in (
+                "theta",
+                "aux_mean",
+                "aux_std",
+                "rmin_idx",
+                "betae_idx",
+                "var_floor",
+                "z_clip",
+                "aux_mean_floor",
+                "aux_clip",
+                "mag_scale",
+                "mag_knots",
+                "near_zero_scale",
+                "neg_scale",
+                "neg_clip",
+                "betae_floor",
+                "oc70_ramp",
+                "oc85_ramp",
+                "lowb_oc_rmin_ramp",
+                "lowb_oc_betae_ramp",
+                "eta_clip",
+                "var_clip",
+            ):
+                arrays[f"{flux}/cal/{key}"] = net[f"cal_{key}"]
         return arrays
 
     arrays = {
@@ -672,7 +814,7 @@ def _apply_activation(x, name):
     raise ValueError(f"unsupported activation: {name}")
 
 
-def _layer_norm(x, weight, bias, eps=np.float32(1e-5)):
+def _layer_norm(x, weight, bias, eps):
     mean = x.mean(axis=-1, keepdims=True)
     var = ((x - mean) ** 2).mean(axis=-1, keepdims=True)
     return (x - mean) / np.sqrt(var + eps) * weight[:, None, :] + bias[:, None, :]
@@ -681,10 +823,6 @@ def _layer_norm(x, weight, bias, eps=np.float32(1e-5)):
 def _forward_resnet_v42(data, x):
     x32 = np.asarray(x, dtype=np.float32)
     inv_ln10 = np.float32(1.0 / math.log(10.0))
-    knots = np.array(
-        [0.0, math.log1p(1.0), math.log1p(10.0), math.log1p(100.0), math.log1p(1000.0)],
-        dtype=np.float32,
-    )
     out = {}
     for i, flux in enumerate(data["output_labels"]):
         flux = str(flux)
@@ -692,6 +830,7 @@ def _forward_resnet_v42(data, x):
         log10_mask = np.asarray(data["input_log10_mask"][i], dtype=bool)
         x_mean = data["input_mean"][i].astype(np.float32)
         x_std = data["input_std"][i].astype(np.float32)
+        ln_eps = np.float32(data["layer_norm_epsilon"][i])
 
         log_x = np.log(np.maximum(x32, floor)) * inv_ln10
         xt = np.where(log10_mask[None, :], log_x, x32)
@@ -701,12 +840,12 @@ def _forward_resnet_v42(data, x):
         h = np.einsum("ebi,eoi->ebo", z_in[None], data[f"{flux}/inp/weight"]) + data[f"{flux}/inp/bias"][:, None, :]
         h = _apply_activation(h, act)
         for b in range(int(data["num_blocks"][i])):
-            ln = _layer_norm(h, data[f"{flux}/block_{b}/norm/weight"], data[f"{flux}/block_{b}/norm/bias"])
+            ln = _layer_norm(h, data[f"{flux}/block_{b}/norm/weight"], data[f"{flux}/block_{b}/norm/bias"], ln_eps)
             u = np.einsum("ebi,eoi->ebo", ln, data[f"{flux}/block_{b}/linear1/weight"]) + data[f"{flux}/block_{b}/linear1/bias"][:, None, :]
             u = _apply_activation(u, act)
             u = np.einsum("ebi,eoi->ebo", u, data[f"{flux}/block_{b}/linear2/weight"]) + data[f"{flux}/block_{b}/linear2/bias"][:, None, :]
             h = h + u
-        z = _layer_norm(h, data[f"{flux}/norm/weight"], data[f"{flux}/norm/bias"])
+        z = _layer_norm(h, data[f"{flux}/norm/weight"], data[f"{flux}/norm/bias"], ln_eps)
 
         mh = _apply_activation(
             np.einsum("ebi,eoi->ebo", z, data[f"{flux}/mean_head_0/weight"]) + data[f"{flux}/mean_head_0/bias"][:, None, :],
@@ -724,9 +863,10 @@ def _forward_resnet_v42(data, x):
         y_mean = np.float32(data["output_mean"][i])
         y_std = np.float32(data["output_std"][i])
         asinh_scale = np.float32(data["asinh_scale"][i])
+        asinh_lo, asinh_hi = data["asinh_clip"][i]
         z_y = mu_raw * y_std + y_mean
         v_y = v_raw_head * (y_std ** 2)
-        zc = np.clip(z_y, np.float32(-15.0), np.float32(15.0))
+        zc = np.clip(z_y, np.float32(asinh_lo), np.float32(asinh_hi))
         ep, em = np.exp(zc), np.exp(-zc)
         sinh_z = np.float32(0.5) * (ep - em)
         cosh_z = np.float32(0.5) * (ep + em)
@@ -740,36 +880,49 @@ def _forward_resnet_v42(data, x):
             mu = np.maximum(mu, np.float32(clamp_min))
         var = np.maximum(var, np.float32(0.0))
 
-        # Post-hoc physical variance calibration (V42PhysicalVariance).
-        v0 = np.maximum(var, np.float32(1e-12))
-        z_c = np.clip(z_in, np.float32(-6.0), np.float32(6.0))
-        aux_raw = np.stack([np.log(np.maximum(np.abs(mu), np.float32(1e-6))), np.log(v0)], axis=1)
-        aux = np.clip((aux_raw - data[f"{flux}/cal/aux_mean"][None, :]) / data[f"{flux}/cal/aux_std"][None, :], np.float32(-6.0), np.float32(6.0))
-        q = np.log1p(np.abs(mu) / np.float32(0.1))
+        # Post-hoc physical variance calibration (V42PhysicalVariance):
+        # every knot, threshold, clip, and floor is stored under {flux}/cal/*.
+        cal = lambda k: data[f"{flux}/cal/{k}"]
+        v0 = np.maximum(var, np.float32(cal("var_floor")))
+        z_lo, z_hi = cal("z_clip")
+        z_c = np.clip(z_in, np.float32(z_lo), np.float32(z_hi))
+        aux_raw = np.stack([np.log(np.maximum(np.abs(mu), np.float32(cal("aux_mean_floor")))), np.log(v0)], axis=1)
+        aux_lo, aux_hi = cal("aux_clip")
+        aux = np.clip((aux_raw - cal("aux_mean")[None, :]) / cal("aux_std")[None, :], np.float32(aux_lo), np.float32(aux_hi))
+
+        knots = cal("mag_knots").astype(np.float32)
+        q = np.log1p(np.abs(mu) / np.float32(cal("mag_scale")))
         r0 = np.clip((q - knots[0]) / (knots[1] - knots[0]), np.float32(0.0), np.float32(1.0))
         r1 = np.clip((q - knots[1]) / (knots[2] - knots[1]), np.float32(0.0), np.float32(1.0))
         r2 = np.clip((q - knots[2]) / (knots[3] - knots[2]), np.float32(0.0), np.float32(1.0))
         r3 = np.clip((q - knots[3]) / (knots[4] - knots[3]), np.float32(0.0), np.float32(1.0))
         b_mag = np.stack([np.float32(1.0) - r0, r0 - r1, r1 - r2, r2 - r3, r3], axis=1)
-        near_zero = np.exp(-np.abs(mu) / np.float32(0.1))[:, None]
-        neg_in = np.clip(-mu / np.float32(0.05), np.float32(-30.0), np.float32(30.0))
+        near_zero = np.exp(-np.abs(mu) / np.float32(cal("near_zero_scale")))[:, None]
+        neg_lo, neg_hi = cal("neg_clip")
+        neg_in = np.clip(-mu / np.float32(cal("neg_scale")), np.float32(neg_lo), np.float32(neg_hi))
         neg = np.float32(1.0) / (np.float32(1.0) + np.exp(-neg_in))
         neg_feat = np.stack([neg, neg * q], axis=1)
 
-        rmin = x32[:, int(data[f"{flux}/cal/rmin_idx"])]
-        log10_betae = np.log(np.maximum(x32[:, int(data[f"{flux}/cal/betae_idx"])], np.float32(1e-8))) * inv_ln10
-        oc70 = np.clip((rmin - np.float32(0.70)) / np.float32(0.10), np.float32(0.0), np.float32(1.0))[:, None]
-        oc85 = np.clip((rmin - np.float32(0.85)) / np.float32(0.10), np.float32(0.0), np.float32(1.0))[:, None]
+        rmin = x32[:, int(cal("rmin_idx"))]
+        log10_betae = np.log(np.maximum(x32[:, int(cal("betae_idx"))], np.float32(cal("betae_floor")))) * inv_ln10
+        oc70_off, oc70_w = cal("oc70_ramp")
+        oc85_off, oc85_w = cal("oc85_ramp")
+        lowb_r_off, lowb_r_w = cal("lowb_oc_rmin_ramp")
+        lowb_b_thr, lowb_b_w = cal("lowb_oc_betae_ramp")
+        oc70 = np.clip((rmin - np.float32(oc70_off)) / np.float32(oc70_w), np.float32(0.0), np.float32(1.0))[:, None]
+        oc85 = np.clip((rmin - np.float32(oc85_off)) / np.float32(oc85_w), np.float32(0.0), np.float32(1.0))[:, None]
         lowb_oc = (
-            np.clip((rmin - np.float32(0.65)) / np.float32(0.10), np.float32(0.0), np.float32(1.0))
-            * np.clip((np.float32(-2.8) - log10_betae) / np.float32(0.60), np.float32(0.0), np.float32(1.0))
+            np.clip((rmin - np.float32(lowb_r_off)) / np.float32(lowb_r_w), np.float32(0.0), np.float32(1.0))
+            * np.clip((np.float32(lowb_b_thr) - log10_betae) / np.float32(lowb_b_w), np.float32(0.0), np.float32(1.0))
         )[:, None]
         feats = np.concatenate(
             [np.ones((len(mu), 1), dtype=np.float32), z_c, aux, b_mag, near_zero, neg_feat, oc70, oc85, lowb_oc],
             axis=1,
         )
-        eta = np.clip(feats @ data[f"{flux}/cal/theta"], np.float32(-25.0), np.float32(25.0))
-        v_cal = np.clip(v0 * np.exp(eta), np.float32(1e-12), np.float32(1e12))
+        eta_lo, eta_hi = cal("eta_clip")
+        eta = np.clip(feats @ cal("theta"), np.float32(eta_lo), np.float32(eta_hi))
+        v_lo, v_hi = cal("var_clip")
+        v_cal = np.clip(v0 * np.exp(eta), np.float32(v_lo), np.float32(v_hi))
         out[flux] = (mu.astype(np.float64), v_cal.astype(np.float64))
     return out
 
